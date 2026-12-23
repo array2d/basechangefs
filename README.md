@@ -82,3 +82,7 @@ cargo clippy --all-targets --locked -- -D warnings
 ```
 
 集成测试在临时 Git 仓库中执行真实挂载，需要当前用户拥有 FUSE 挂载权限。
+
+## 许可协议
+
+[MIT License](LICENSE)
