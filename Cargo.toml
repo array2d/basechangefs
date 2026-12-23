@@ -1,0 +1,10 @@
+[package]
+name = "basechangefs"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+anyhow = "1"
+fuser = { version = "0.16", default-features = false, features = ["abi-7-31"] }
+libc = "0.2"
+tempfile = "3"
