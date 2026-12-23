@@ -2,7 +2,7 @@
 
 ## 为什么我们痛恨长期维护 fork
 
-只改了 HAMi-core 的一个限流函数，打开 fork 却看到整个项目。想知道我们到底维护了哪些文件，还得找准上游版本做对比。即使没碰那个函数，上游的更新也得反复同步到我们的分支。
+假设我们只改了 Linux 内核里一个驱动的几个文件。打开 fork，看到的却是整棵内核源码树。想知道哪些文件由我们维护，还得找准上游版本做对比。即使那个驱动没变，也得反复把上游更新同步到自己的分支。
 
 我们希望打开自己的仓库，就能看清自己的改动。上游在 `base` 独立演进，`change` 只保留有差异的文件。上游采纳了同样的改动，合并后这份副本就会自动消失。
 
@@ -21,12 +21,12 @@ Linux FUSE 文件系统。挂载期间可同时编辑三个目录。
 
 ## 快速开始
 
-需要 Linux、Git、Rust 稳定版、可访问的 `/dev/fuse` 和 `fusermount3`。
+需要 Linux、Git、Rust 稳定版、可访问的 `/dev/fuse` 和 `fusermount3`。先将环境变量 `UPSTREAM_URL` 设为上游 Git 仓库地址。
 
 ```sh
 cargo build --release --locked
 mkdir -p workspace/merge workspace/build
-git clone https://github.com/Project-HAMi/HAMi-core.git workspace/base
+git clone "$UPSTREAM_URL" workspace/base
 git init -b main workspace/change
 cd workspace
 ../target/release/basechangefs init base change
@@ -45,10 +45,9 @@ git -C change commit -m "Record upstream commit"
 
 ## .basechangefs
 
-唯一的元数据文件。根目录首行由 init 和 rebase 维护，保存上次合并的上游提交号。其余行和子目录中的同名文件使用 Git ignore 风格的规则。
+唯一的元数据文件。根目录首行由 init 和 rebase 维护，保存上次合并的上游提交号。保留首行，在下方添加规则。子目录中的同名文件只写规则。
 
 ```text
-base f401c5152a120f36d30a421c9f754ff743c16913
 /test/
 *.md
 !README.md
@@ -64,7 +63,7 @@ base f401c5152a120f36d30a421c9f754ff743c16913
 git -C change status --short --ignored
 git -C change add -A
 git -C change commit -m "Record local edits"
-git -C base pull --ff-only origin main
+git -C base pull --ff-only
 ../target/release/basechangefs rebase base change
 git -C change diff
 git -C change add -A
