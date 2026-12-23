@@ -162,6 +162,7 @@ impl View {
     fn move_entry(&mut self, source: PathBuf, target: PathBuf, flags: u32) -> Result<()> {
         match flags {
             0 => {}
+            #[cfg(target_os = "linux")]
             libc::RENAME_NOREPLACE => {
                 if self.tree.resolve(&target).is_ok() {
                     return Err(Error::from_raw_os_error(libc::EEXIST));

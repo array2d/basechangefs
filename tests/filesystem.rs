@@ -79,25 +79,26 @@ impl Workspace {
         }
         panic!("mount timeout")
     }
+    fn unmount(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        let mut command = Command::new("fusermount3");
+        #[cfg(target_os = "linux")]
+        command.arg("-uz");
+        #[cfg(target_os = "macos")]
+        let mut command = Command::new("umount");
+        command.arg(&self.mount).status().unwrap().success()
+    }
     fn stop(&mut self) {
-        assert!(
-            Command::new("fusermount3")
-                .arg("-uz")
-                .arg(&self.mount)
-                .status()
-                .unwrap()
-                .success()
-        );
+        assert!(self.unmount());
         assert!(self.server.take().unwrap().wait().unwrap().success());
     }
 }
 impl Drop for Workspace {
     fn drop(&mut self) {
-        if let Some(server) = &mut self.server {
-            let _ = Command::new("fusermount3")
-                .arg("-uz")
-                .arg(&self.mount)
-                .status();
+        if let Some(mut server) = self.server.take() {
+            if !self.unmount() {
+                let _ = server.kill();
+            }
             let _ = server.wait();
         }
     }
@@ -382,4 +383,23 @@ fn explicit_layers() {
     assert!(!manifest.exists());
     workspace.stop();
     assert_eq!(fs::read_to_string(configuration).unwrap(), rules);
+}
+
+#[test]
+fn rejects_invalid_mount() {
+    let workspace = Workspace::new();
+    let result = Command::new(env!("CARGO_BIN_EXE_basechangefs"))
+        .arg("mount")
+        .arg(&workspace.base)
+        .arg(&workspace.change)
+        .arg(&workspace.change)
+        .output()
+        .unwrap();
+    assert!(!result.status.success());
+    assert!(
+        String::from_utf8(result.stderr)
+            .unwrap()
+            .contains("use a separate empty mount directory")
+    );
+    assert!(!workspace.change.join(".basechangefs").exists());
 }

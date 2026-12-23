@@ -17,7 +17,7 @@ checksum = "2cb931c189b85683d69a5cfad41d4d418671e1ac413dd209f3f2fc31e3cfd902"
 
 [[package]]
 name = "basechangefs"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "fuser",
@@ -106,6 +106,7 @@ dependencies = [
  "memchr",
  "nix",
  "page_size",
+ "pkg-config",
  "smallvec",
  "zerocopy",
 ]
@@ -201,6 +202,12 @@ dependencies = [
  "libc",
  "winapi",
 ]
+
+[[package]]
+name = "pkg-config"
+version = "0.3.34"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548"
 
 [[package]]
 name = "proc-macro2"

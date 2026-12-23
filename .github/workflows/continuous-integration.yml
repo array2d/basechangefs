@@ -1,0 +1,71 @@
+name: Continuous integration
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            target: x86_64-unknown-linux-musl
+            binary: basechangefs-linux-amd64
+          - runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+            binary: basechangefs-linux-arm64
+          - runner: macos-15-intel
+            target: x86_64-apple-darwin
+            binary: basechangefs-macos-amd64
+          - runner: macos-15
+            target: aarch64-apple-darwin
+            binary: basechangefs-macos-arm64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    env:
+      CARGO_BUILD_TARGET: ${{ matrix.target }}
+      BINARY: ${{ matrix.binary }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y fuse3 musl-tools
+      - if: runner.os == 'macOS'
+        run: |
+          brew install --cask macfuse
+          echo "PKG_CONFIG_PATH=/usr/local/lib/pkgconfig" >> "$GITHUB_ENV"
+      - name: Configure stable Rust
+        run: |
+          rustup toolchain install stable --profile minimal --component clippy,rustfmt --target "$CARGO_BUILD_TARGET"
+          rustup default stable
+      - name: Check and build
+        run: |
+          cargo fmt --check
+          cargo clippy --locked --all-targets -- -D warnings
+          cargo build --locked --release
+          cp "target/$CARGO_BUILD_TARGET/release/basechangefs" "$BINARY"
+      - name: Check static linkage and test Linux mounts
+        if: runner.os == 'Linux'
+        run: |
+          readelf -l "$BINARY" | awk '/INTERP/ {exit 1}'
+          readelf -d "$BINARY" | awk '/NEEDED/ {exit 1}'
+          cargo test --locked --release
+      - name: Check macFUSE linkage and test without mounting
+        if: runner.os == 'macOS'
+        run: |
+          otool -L "$BINARY" | grep libfuse
+          cargo test --locked --release --test filesystem rejects_invalid_mount
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.binary }}
+          path: ${{ matrix.binary }}
+          if-no-files-found: error
