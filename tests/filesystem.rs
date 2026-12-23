@@ -251,6 +251,8 @@ fn live_directories() {
     let local = workspace.change.join("README.md");
     let rules = workspace.change.join(".basechangefs");
     let header = fs::read_to_string(&rules).unwrap();
+    let revision = git(&workspace.base, &["rev-parse", "HEAD"]);
+    assert!(header.starts_with(&format!("# This project uses basechangefs to keep local changes separate from upstream.\n# https://github.com/array2d/basechangefs\nbase {revision}")));
     fs::write(&original, "base edited").unwrap();
     assert_eq!(fs::read_to_string(&document).unwrap(), "base edited");
     fs::write(&local, "independent").unwrap();

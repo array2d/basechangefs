@@ -101,10 +101,11 @@ impl Change {
                 continue;
             }
             let mut builder = GitignoreBuilder::new(parent);
-            for (index, line) in rules_text(&path)?.lines().enumerate() {
-                if line.is_empty() {
-                    continue;
-                }
+            for (index, line) in rules_text(&path)?
+                .lines()
+                .filter(|line| !line.is_empty() && !line.starts_with('#'))
+                .enumerate()
+            {
                 let (layer, pattern) = line.split_once(' ').context("expected layer and path")?;
                 if index == 0
                     && parent.as_os_str().is_empty()
@@ -144,7 +145,7 @@ impl Change {
         if !configuration.try_exists()? {
             initialize(
                 &configuration,
-                format!("base {}\n{DEFAULT_PATHS}", head(&base)?).as_bytes(),
+                format!("# This project uses basechangefs to keep local changes separate from upstream.\n# https://github.com/array2d/basechangefs\nbase {}\n{DEFAULT_PATHS}", head(&base)?).as_bytes(),
             )?;
         }
         let tree = Tree { base, change: self };
