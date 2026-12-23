@@ -1,6 +1,5 @@
 use anyhow::{Result, ensure};
 use std::{path::Path, process::Command};
-use tempfile::TempDir;
 
 pub fn git(directory: &Path, arguments: &[&str]) -> Result<Vec<u8>> {
     let mut command = Command::new("git");
@@ -40,41 +39,6 @@ pub fn head(base: &Path) -> Result<String> {
             .trim()
             .to_owned(),
     )
-}
-
-pub fn checkout(base: &Path, commit: &str) -> Result<TempDir> {
-    let directory = tempfile::tempdir()?;
-    let path = directory.path();
-    git(
-        path,
-        &[
-            "clone",
-            "--quiet",
-            "--shared",
-            "--no-checkout",
-            "--",
-            base.to_str()
-                .ok_or_else(|| anyhow::anyhow!("base path must be UTF-8"))?,
-            ".",
-        ],
-    )?;
-    git(path, &["checkout", "--quiet", "--detach", commit])?;
-    ensure!(
-        git(
-            path,
-            &["ls-files", "--", ".basechangefs", "**/.basechangefs"]
-        )?
-        .is_empty(),
-        "reserved .basechangefs in base"
-    );
-    let entries = git(path, &["ls-files", "--stage", "-z"])?;
-    ensure!(
-        !entries
-            .split(|byte| *byte == 0)
-            .any(|entry| entry.starts_with(b"160000 ")),
-        "submodules are unsupported"
-    );
-    Ok(directory)
 }
 
 pub const RULES: &str = ".basechangefs";

@@ -121,7 +121,7 @@ impl View {
         } else if writable {
             self.tree.copy(path)?
         } else {
-            self.tree.resolve(path)?.to_owned()
+            self.tree.resolve(path)?
         };
         let file = OpenOptions::new()
             .read(access != libc::O_WRONLY)
@@ -131,7 +131,6 @@ impl View {
             .custom_flags(libc::O_NOFOLLOW)
             .open(&target)?;
         if mode.is_some() {
-            self.tree.entries.insert(path.to_owned(), target);
             self.remember(path.to_owned())?;
         }
         self.sequence += 1;
@@ -142,10 +141,11 @@ impl View {
         Ok(self.sequence)
     }
     fn close(&mut self, handle: u64) -> Result<()> {
-        self.files.remove(&handle);
+        let file = self.files.remove(&handle).unwrap();
         if let Some(number) = self.writers.remove(&handle)
             && !self.writers.values().any(|writer| *writer == number)
             && let Some(path) = self.paths.get(&number)
+            && file.metadata()?.nlink() != 0
         {
             self.tree.prune(path)?;
         }
@@ -163,7 +163,7 @@ impl View {
         match flags {
             0 => {}
             libc::RENAME_NOREPLACE => {
-                if self.tree.entries.contains_key(&target) {
+                if self.tree.resolve(&target).is_ok() {
                     return Err(Error::from_raw_os_error(libc::EEXIST));
                 }
             }
@@ -210,16 +210,14 @@ impl View {
             (number, FileType::Directory, ".".into()),
             (parent, FileType::Directory, "..".into()),
         ];
-        let children: Vec<_> = self
-            .tree
-            .entries
-            .keys()
-            .filter(|path| path.parent() == Some(&directory))
-            .cloned()
-            .collect();
+        let children = self.tree.children(&directory)?;
         for child in children {
             let name = child.file_name().unwrap().to_owned();
-            let entry = self.remember(child)?;
+            let entry = match self.remember(child) {
+                Ok(entry) => entry,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error),
+            };
             entries.push((entry.ino, entry.kind, name));
         }
         for (index, (inode, kind, name)) in entries.into_iter().enumerate().skip(offset as usize) {
@@ -242,7 +240,7 @@ impl Filesystem for View {
             None => self
                 .path(number)
                 .and_then(|name| self.tree.resolve(name))
-                .and_then(Path::symlink_metadata),
+                .and_then(|path| path.symlink_metadata()),
         };
         respond!(reply,metadata,value=>reply.attr(&LIFETIME,&attributes(number,value)))
     }
@@ -260,7 +258,7 @@ impl Filesystem for View {
         respond!(reply,self.path(number).and_then(|name|self.tree.resolve(name)).and_then(fs::read_link),target=>reply.data(target.as_os_str().as_bytes()))
     }
     fn open(&mut self, _: &Request<'_>, number: u64, flags: i32, reply: ReplyOpen) {
-        respond!(reply,self.path(number).map(Path::to_owned).and_then(|path|self.open_file(&path,flags,None)),handle=>reply.opened(handle,0))
+        respond!(reply,self.path(number).map(Path::to_owned).and_then(|path|self.open_file(&path,flags,None)),handle=>reply.opened(handle,fuser::consts::FOPEN_DIRECT_IO))
     }
     fn read(
         &mut self,
@@ -323,7 +321,7 @@ impl Filesystem for View {
             let handle = self.open_file(&path, flags, Some(mode & !mask))?;
             Ok((self.remember(path)?, handle))
         })();
-        respond!(reply,result,(entry,handle)=>reply.created(&LIFETIME,&entry,0,handle,0))
+        respond!(reply,result,(entry,handle)=>reply.created(&LIFETIME,&entry,0,handle,fuser::consts::FOPEN_DIRECT_IO))
     }
     fn mkdir(
         &mut self,
@@ -339,7 +337,6 @@ impl Filesystem for View {
             fs::DirBuilder::new()
                 .mode(mode & !mask & 0o777)
                 .create(&directory)?;
-            self.tree.entries.insert(path.clone(), directory);
             self.remember(path)
         });
         respond!(reply,result,entry=>reply.entry(&LIFETIME,&entry,0))
@@ -355,7 +352,6 @@ impl Filesystem for View {
         let result = self.child(parent, name).and_then(|path| {
             let link = self.tree.prepare(&path)?;
             symlink(target, &link)?;
-            self.tree.entries.insert(path.clone(), link);
             let entry = self.remember(path.clone())?;
             self.tree.prune(&path)?;
             Ok(entry)

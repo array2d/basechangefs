@@ -24,8 +24,7 @@ fn main() -> Result<()> {
                     && fs::read_dir(&mount)?.next().is_none(),
                 "use a separate empty mount directory"
             );
-            let checkout = change.checkout(&base)?;
-            filesystem::mount(checkout, &mount)
+            filesystem::mount(change.live(base)?, &mount)
         }
         _ => bail!("invalid command or argument count"),
     }
