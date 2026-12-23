@@ -59,6 +59,14 @@ pub fn checkout(base: &Path, commit: &str) -> Result<TempDir> {
         ],
     )?;
     git(path, &["checkout", "--quiet", "--detach", commit])?;
+    ensure!(
+        git(
+            path,
+            &["ls-files", "--", ".basechangefs", "**/.basechangefs"]
+        )?
+        .is_empty(),
+        "reserved .basechangefs in base"
+    );
     let entries = git(path, &["ls-files", "--stage", "-z"])?;
     ensure!(
         !entries
@@ -67,4 +75,33 @@ pub fn checkout(base: &Path, commit: &str) -> Result<TempDir> {
         "submodules are unsupported"
     );
     Ok(directory)
+}
+
+pub const RULES: &str = ".basechangefs";
+
+pub fn files(root: &Path) -> Result<Vec<std::path::PathBuf>> {
+    let mut result = Vec::new();
+    let mut directories = vec![root.to_path_buf()];
+    while let Some(directory) = directories.pop() {
+        for item in std::fs::read_dir(directory)? {
+            let item = item?;
+            if item.file_name() == ".git" {
+                continue;
+            }
+            let path = item.path();
+            let kind = item.file_type()?;
+            if kind.is_dir() {
+                directories.push(path);
+                continue;
+            }
+            ensure!(
+                kind.is_file() || kind.is_symlink(),
+                "unsupported file {}",
+                path.display()
+            );
+            result.push(path.strip_prefix(root)?.to_owned());
+        }
+    }
+    result.sort();
+    Ok(result)
 }
