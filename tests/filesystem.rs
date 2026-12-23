@@ -345,6 +345,14 @@ fn independent_licenses() {
     assert_eq!(fs::read_to_string(&local).unwrap(), "local license");
     workspace.start();
     assert_eq!(fs::read_to_string(&visible).unwrap(), "upstream license");
+    assert!(
+        Command::new("cmp")
+            .arg(&original)
+            .arg(&visible)
+            .status()
+            .unwrap()
+            .success()
+    );
     assert!(fs::write(&visible, "edit").is_err());
     assert!(fs::remove_file(&visible).is_err());
     assert!(fs::rename(workspace.mount.join("README.md"), &visible).is_err());

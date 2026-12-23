@@ -41,6 +41,8 @@ pub fn mount(tree: Tree, mount: &Path) -> anyhow::Result<()> {
             MountOption::DefaultPermissions,
             MountOption::NoDev,
             MountOption::NoSuid,
+            #[cfg(target_os = "macos")]
+            MountOption::CUSTOM("auto_cache".into()),
         ],
     )?;
     Ok(())
@@ -229,6 +231,10 @@ impl View {
         Ok(())
     }
 }
+#[cfg(target_os = "linux")]
+const OPEN_FLAGS: u32 = fuser::consts::FOPEN_DIRECT_IO;
+#[cfg(target_os = "macos")]
+const OPEN_FLAGS: u32 = 0;
 const LIFETIME: Duration = Duration::ZERO;
 
 impl Filesystem for View {
@@ -259,7 +265,7 @@ impl Filesystem for View {
         respond!(reply,self.path(number).and_then(|name|self.tree.resolve(name)).and_then(fs::read_link),target=>reply.data(target.as_os_str().as_bytes()))
     }
     fn open(&mut self, _: &Request<'_>, number: u64, flags: i32, reply: ReplyOpen) {
-        respond!(reply,self.path(number).map(Path::to_owned).and_then(|path|self.open_file(&path,flags,None)),handle=>reply.opened(handle,fuser::consts::FOPEN_DIRECT_IO))
+        respond!(reply,self.path(number).map(Path::to_owned).and_then(|path|self.open_file(&path,flags,None)),handle=>reply.opened(handle,OPEN_FLAGS))
     }
     fn read(
         &mut self,
@@ -322,7 +328,7 @@ impl Filesystem for View {
             let handle = self.open_file(&path, flags, Some(mode & !mask))?;
             Ok((self.remember(path)?, handle))
         })();
-        respond!(reply,result,(entry,handle)=>reply.created(&LIFETIME,&entry,0,handle,fuser::consts::FOPEN_DIRECT_IO))
+        respond!(reply,result,(entry,handle)=>reply.created(&LIFETIME,&entry,0,handle,OPEN_FLAGS))
     }
     fn mkdir(
         &mut self,
