@@ -2,6 +2,11 @@
 
 Maintain just the files you change in a separate Git repository, without keeping a full fork in sync.
 
+<p align="center">
+  <img src="docs/fork.gif" width="49%" alt="Fork tracks the full tree. Sync the fork to pick up the upstream update to io.rs.">
+  <img src="docs/basechange.gif" width="49%" alt="Only math.rs is overridden in change. The update to io.rs appears in merge as soon as base changes.">
+</p>
+
 **`merge` stores no data. It shows a live view of `base` and `change`.**
 
 By default, reads prefer `change`, then `base`. Edits through `merge` go to `change` at the original paths. Deleting an override reveals the upstream file. Matching copies are removed on mount or after the last writer closes.
