@@ -25,7 +25,7 @@ fn main() -> Result<()> {
                 "use a separate empty mount directory"
             );
             let checkout = change.checkout(&base)?;
-            filesystem::mount(checkout, change, &mount)
+            filesystem::mount(checkout, &mount)
         }
         _ => bail!("invalid command or argument count"),
     }

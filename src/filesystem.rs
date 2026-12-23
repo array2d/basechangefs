@@ -1,10 +1,10 @@
-use crate::change::Change;
+use crate::{change::Tree, repository::RULES};
 use fuser::*;
 use std::{
     collections::HashMap,
     ffi::OsStr,
     fs::{self, File, Metadata, OpenOptions, Permissions},
-    io::{self, Error, Result},
+    io::{Error, Result},
     os::unix::{
         ffi::OsStrExt,
         fs::{DirBuilderExt, FileExt, MetadataExt, OpenOptionsExt, PermissionsExt, symlink},
@@ -12,29 +12,26 @@ use std::{
     path::{Path, PathBuf},
     time::{Duration, SystemTime},
 };
-use tempfile::TempDir;
 
 struct View {
-    directory: TempDir,
-    change: Change,
+    tree: Tree,
     paths: HashMap<u64, PathBuf>,
     numbers: HashMap<PathBuf, u64>,
     files: HashMap<u64, File>,
     sequence: u64,
-    dirty: bool,
+    writers: HashMap<u64, u64>,
 }
 
-pub fn mount(directory: TempDir, change: Change, mount: &Path) -> anyhow::Result<()> {
-    let paths = HashMap::from([(1, directory.path().to_owned())]);
-    let numbers = HashMap::from([(directory.path().to_owned(), 1)]);
+pub fn mount(tree: Tree, mount: &Path) -> anyhow::Result<()> {
+    let paths = HashMap::from([(1, PathBuf::new())]);
+    let numbers = HashMap::from([(PathBuf::new(), 1)]);
     let view = View {
-        directory,
-        change,
+        tree,
         paths,
         numbers,
         files: HashMap::new(),
         sequence: 1,
-        dirty: false,
+        writers: HashMap::new(),
     };
     fuser::mount2(
         view,
@@ -97,13 +94,13 @@ impl View {
             .ok_or_else(|| Error::from_raw_os_error(libc::ENOENT))
     }
     fn child(&self, parent: u64, name: &OsStr) -> Result<PathBuf> {
-        if name == ".git" || Path::new(name).file_name() != Some(name) {
+        if name == ".git" || name == RULES || Path::new(name).file_name() != Some(name) {
             return Err(Error::from_raw_os_error(libc::ENOENT));
         }
         Ok(self.path(parent)?.join(name))
     }
     fn remember(&mut self, path: PathBuf) -> Result<FileAttr> {
-        let metadata = path.symlink_metadata()?;
+        let metadata = self.tree.resolve(&path)?.symlink_metadata()?;
         let number = *self.numbers.entry(path.clone()).or_insert_with(|| {
             self.sequence += 1;
             self.paths.insert(self.sequence, path);
@@ -116,50 +113,57 @@ impl View {
             .get(&handle)
             .ok_or_else(|| Error::from_raw_os_error(libc::EBADF))
     }
-    fn persist(&mut self) -> Result<()> {
-        if self.dirty {
-            self.change.save(self.directory.path()).map_err(|error| {
-                eprintln!("{error:#}");
-                io::Error::from_raw_os_error(libc::EIO)
-            })?;
-            self.dirty = false;
-        }
-        Ok(())
-    }
-    fn changed(&mut self) -> Result<()> {
-        self.dirty = true;
-        self.persist()
-    }
     fn open_file(&mut self, path: &Path, flags: i32, mode: Option<u32>) -> Result<u64> {
         let access = flags & libc::O_ACCMODE;
+        let writable = access != libc::O_RDONLY || mode.is_some();
+        let target = if mode.is_some() {
+            self.tree.prepare(path)?
+        } else if writable {
+            self.tree.copy(path)?
+        } else {
+            self.tree.resolve(path)?.to_owned()
+        };
         let file = OpenOptions::new()
             .read(access != libc::O_WRONLY)
-            .write(access != libc::O_RDONLY || mode.is_some())
+            .write(writable)
             .create_new(mode.is_some())
             .mode(mode.unwrap_or(0) & 0o777)
             .custom_flags(libc::O_NOFOLLOW)
-            .open(path)?;
+            .open(&target)?;
+        if mode.is_some() {
+            self.tree.entries.insert(path.to_owned(), target);
+            self.remember(path.to_owned())?;
+        }
         self.sequence += 1;
+        if writable {
+            self.writers.insert(self.sequence, self.numbers[path]);
+        }
         self.files.insert(self.sequence, file);
         Ok(self.sequence)
     }
+    fn close(&mut self, handle: u64) -> Result<()> {
+        self.files.remove(&handle);
+        if let Some(number) = self.writers.remove(&handle)
+            && !self.writers.values().any(|writer| *writer == number)
+            && let Some(path) = self.paths.get(&number)
+        {
+            self.tree.prune(path)?;
+        }
+        Ok(())
+    }
     fn remove(&mut self, parent: u64, name: &OsStr, directory: bool) -> Result<()> {
         let path = self.child(parent, name)?;
-        if directory {
-            fs::remove_dir(&path)?
-        } else {
-            fs::remove_file(&path)?
-        }
+        self.tree.remove(&path, directory)?;
         if let Some(removed) = self.numbers.remove(&path) {
             self.paths.remove(&removed);
         }
-        self.changed()
+        Ok(())
     }
     fn move_entry(&mut self, source: PathBuf, target: PathBuf, flags: u32) -> Result<()> {
         match flags {
             0 => {}
             libc::RENAME_NOREPLACE => {
-                if target.symlink_metadata().is_ok() {
+                if self.tree.entries.contains_key(&target) {
                     return Err(Error::from_raw_os_error(libc::EEXIST));
                 }
             }
@@ -168,7 +172,7 @@ impl View {
         if source == target {
             return Ok(());
         }
-        fs::rename(&source, &target)?;
+        let moved = self.tree.rename(&source, &target)?;
         if let Some(replaced) = self.numbers.remove(&target) {
             self.paths.remove(&replaced);
         }
@@ -184,7 +188,16 @@ impl View {
                 self.numbers.insert(path.clone(), *number);
             }
         }
-        self.changed()
+        for name in moved {
+            if !self
+                .numbers
+                .get(&name)
+                .is_some_and(|number| self.writers.values().any(|writer| writer == number))
+            {
+                self.tree.prune(&name)?;
+            }
+        }
+        Ok(())
     }
     fn list(&mut self, number: u64, offset: i64, reply: &mut ReplyDirectory) -> Result<()> {
         let directory = self.path(number)?.to_owned();
@@ -197,15 +210,18 @@ impl View {
             (number, FileType::Directory, ".".into()),
             (parent, FileType::Directory, "..".into()),
         ];
-        for item in fs::read_dir(directory)? {
-            let item = item?;
-            if item.file_name() == ".git" {
-                continue;
-            }
-            let entry = self.remember(item.path())?;
-            entries.push((entry.ino, entry.kind, item.file_name()));
+        let children: Vec<_> = self
+            .tree
+            .entries
+            .keys()
+            .filter(|path| path.parent() == Some(&directory))
+            .cloned()
+            .collect();
+        for child in children {
+            let name = child.file_name().unwrap().to_owned();
+            let entry = self.remember(child)?;
+            entries.push((entry.ino, entry.kind, name));
         }
-        entries[2..].sort_by(|left, right| left.2.cmp(&right.2));
         for (index, (inode, kind, name)) in entries.into_iter().enumerate().skip(offset as usize) {
             if reply.add(inode, index as i64 + 1, kind, name) {
                 break;
@@ -223,7 +239,10 @@ impl Filesystem for View {
     fn getattr(&mut self, _: &Request<'_>, number: u64, handle: Option<u64>, reply: ReplyAttr) {
         let metadata = match handle {
             Some(value) => self.file(value).and_then(File::metadata),
-            None => self.path(number).and_then(Path::symlink_metadata),
+            None => self
+                .path(number)
+                .and_then(|name| self.tree.resolve(name))
+                .and_then(Path::symlink_metadata),
         };
         respond!(reply,metadata,value=>reply.attr(&LIFETIME,&attributes(number,value)))
     }
@@ -238,7 +257,7 @@ impl Filesystem for View {
         respond!(reply,self.list(number,offset,&mut reply),()=>reply.ok())
     }
     fn readlink(&mut self, _: &Request<'_>, number: u64, reply: ReplyData) {
-        respond!(reply,self.path(number).and_then(fs::read_link),target=>reply.data(target.as_os_str().as_bytes()))
+        respond!(reply,self.path(number).and_then(|name|self.tree.resolve(name)).and_then(fs::read_link),target=>reply.data(target.as_os_str().as_bytes()))
     }
     fn open(&mut self, _: &Request<'_>, number: u64, flags: i32, reply: ReplyOpen) {
         respond!(reply,self.path(number).map(Path::to_owned).and_then(|path|self.open_file(&path,flags,None)),handle=>reply.opened(handle,0))
@@ -269,13 +288,13 @@ impl Filesystem for View {
         _: Option<u64>,
         reply: ReplyWrite,
     ) {
-        respond!(reply,self.file(handle).and_then(|file|file.write_all_at(data,offset as u64)),()=>{self.dirty=true;reply.written(data.len() as u32)})
+        respond!(reply,self.file(handle).and_then(|file|file.write_all_at(data,offset as u64)),()=>reply.written(data.len() as u32))
     }
     fn flush(&mut self, _: &Request<'_>, _: u64, _: u64, _: u64, reply: ReplyEmpty) {
-        respond!(reply,self.persist(),()=>reply.ok())
+        reply.ok()
     }
-    fn fsync(&mut self, _: &Request<'_>, _: u64, _: u64, _: bool, reply: ReplyEmpty) {
-        respond!(reply,self.persist(),()=>reply.ok())
+    fn fsync(&mut self, _: &Request<'_>, _: u64, handle: u64, _: bool, reply: ReplyEmpty) {
+        respond!(reply,self.file(handle).and_then(File::sync_all),()=>reply.ok())
     }
     fn release(
         &mut self,
@@ -287,11 +306,7 @@ impl Filesystem for View {
         _: bool,
         reply: ReplyEmpty,
     ) {
-        self.files.remove(&handle);
-        respond!(reply,self.persist(),()=>reply.ok())
-    }
-    fn destroy(&mut self) {
-        self.persist().expect("persist change")
+        respond!(reply,self.close(handle),()=>reply.ok())
     }
     fn create(
         &mut self,
@@ -306,7 +321,6 @@ impl Filesystem for View {
         let result = (|| -> Result<_> {
             let path = self.child(parent, name)?;
             let handle = self.open_file(&path, flags, Some(mode & !mask))?;
-            self.changed()?;
             Ok((self.remember(path)?, handle))
         })();
         respond!(reply,result,(entry,handle)=>reply.created(&LIFETIME,&entry,0,handle,0))
@@ -321,9 +335,11 @@ impl Filesystem for View {
         reply: ReplyEntry,
     ) {
         let result = self.child(parent, name).and_then(|path| {
+            let directory = self.tree.prepare(&path)?;
             fs::DirBuilder::new()
                 .mode(mode & !mask & 0o777)
-                .create(&path)?;
+                .create(&directory)?;
+            self.tree.entries.insert(path.clone(), directory);
             self.remember(path)
         });
         respond!(reply,result,entry=>reply.entry(&LIFETIME,&entry,0))
@@ -337,9 +353,12 @@ impl Filesystem for View {
         reply: ReplyEntry,
     ) {
         let result = self.child(parent, name).and_then(|path| {
-            symlink(target, &path)?;
-            self.changed()?;
-            self.remember(path)
+            let link = self.tree.prepare(&path)?;
+            symlink(target, &link)?;
+            self.tree.entries.insert(path.clone(), link);
+            let entry = self.remember(path.clone())?;
+            self.tree.prune(&path)?;
+            Ok(entry)
         });
         respond!(reply,result,entry=>reply.entry(&LIFETIME,&entry,0))
     }
@@ -390,15 +409,17 @@ impl Filesystem for View {
             if user.is_some() || group.is_some() {
                 return Err(Error::from_raw_os_error(libc::EPERM));
             }
+            let name = self.path(number)?.to_owned();
+            let target = self.tree.copy(&name)?;
             let opened;
             let file = match handle {
-                Some(value) => self.file(value)?,
-                None => {
+                Some(value) if self.writers.contains_key(&value) => self.file(value)?,
+                _ => {
                     opened = OpenOptions::new()
                         .read(size.is_none())
                         .write(size.is_some())
                         .custom_flags(libc::O_NOFOLLOW)
-                        .open(self.path(number)?)?;
+                        .open(target)?;
                     &opened
                 }
             };
@@ -421,8 +442,8 @@ impl Filesystem for View {
             }
             file.set_times(times)?;
             let entry = attributes(number, file.metadata()?);
-            if size.is_some() || mode.is_some() {
-                self.changed()?
+            if !self.writers.values().any(|writer| *writer == number) {
+                self.tree.prune(&name)?
             }
             Ok(entry)
         })();

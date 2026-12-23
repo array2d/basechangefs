@@ -8,3 +8,4 @@ anyhow = "1"
 fuser = { version = "0.16", default-features = false, features = ["abi-7-31"] }
 libc = "0.2"
 tempfile = "3"
+ignore = "0.4"
