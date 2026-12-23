@@ -1,19 +1,15 @@
 # basechangefs
 
-两个 Git 仓库，一个可编辑的 Linux FUSE 源码视图。适合持续跟进上游、独立维护少量定制文件的项目。
+**merge 永远没有自己的数据，始终实时反映 base 和 change 两个真实目录。**
+唯一额外读取的是 change 各级目录中的 `.basechangefs` 规则文件。merge 不保存规则副本。
 
-- **base** 存放完整上游代码。工具只读已提交的版本。
-- **change** 按原目录、原文件名保存新增或修改过的完整文件。第一次写入时复制，后续写入直接落到 change。
-- **mount** 显示两个仓库的组合结果，不显示 Git 元数据和规则文件。
+Linux FUSE 文件系统。挂载期间可同时编辑三个目录。
 
-例如，定制 HAMi-core 的一个文件后，change 的 Git 文件列表如下。
+- **base** 是上游工作目录。直接修改 base，未提交的内容也能在 merge 中看到。
+- **change** 以原路径和原文件名保存定制文件。同路径优先读 change，删除 change 副本后重新显示 base。
+- **merge** 是组合视图。写入已有上游文件时，先复制到 change。新文件直接落在 change。通过 merge 删除上游文件会写入排除规则，保留 base。
 
-```text
-.basechangefs
-src/multiprocess/multiprocess_utilization_watcher.c
-```
-
-**相同副本自动删除。** 挂载、最后一个写入句柄关闭、更新上游时会清理重复文件。普通文件比较内容和 Git 可执行位，符号链接比较目标。只改时间不会产生持久差异。
+每次查找、打开、列目录时读取实际目录和当前规则。没有后台同步周期、静态文件清单或完整临时检出。Git 提交号只用于显式合并上游版本。
 
 ## 快速开始
 
@@ -21,21 +17,27 @@ src/multiprocess/multiprocess_utilization_watcher.c
 
 ```sh
 cargo build --release --locked
-mkdir -p workspace/mount workspace/build
+mkdir -p workspace/merge workspace/build
 git clone https://github.com/Project-HAMi/HAMi-core.git workspace/base
 git init -b main workspace/change
 cd workspace
 ../target/release/basechangefs init base change
 git -C change add .basechangefs
-git -C change commit -m "Pin upstream"
-../target/release/basechangefs mount base change mount
+git -C change commit -m "Record upstream commit"
+../target/release/basechangefs mount base change merge
 ```
 
-挂载在前台运行。在另一个终端进入 workspace，编辑 mount 下的文件，构建产物放在 build。已有 change 仓库可跳过 init，base 必须包含锁定的提交。请勿在挂载期间从外部修改 change。
+命令在前台运行。已有 change 仓库时跳过初始化。构建产物建议放在 build，结束时在 workspace 下运行 `fusermount3 -u merge`。
+
+## 并行编辑
+
+路径可见性遵循 change 优先。若 change 已覆盖某个文件，在 base 修改它不会穿透该覆盖。已打开的文件描述符仍指向打开时的文件。编辑器以重命名替换文件后，重新打开路径即可读取新版本。多个进程同时写同一文件遵循 Linux 写入语义，不自动合并并发写入。
+
+关闭最后一个 merge 写入句柄时清理与 base 相同的副本。普通文件比较内容和 Git 可执行位，符号链接比较目标。若路径同时被排除，删除副本后该路径隐藏。
 
 ## .basechangefs
 
-唯一的元数据文件。根目录首行是 `base`、空格及上游完整提交号，由 init 和 rebase 写入。下例展示根目录规则。
+唯一的元数据文件。根目录首行由 init 和 rebase 维护，保存上次合并的上游提交号。其余行和子目录中的同名文件使用 Git ignore 风格的规则。
 
 ```text
 base f401c5152a120f36d30a421c9f754ff743c16913
@@ -44,20 +46,15 @@ base f401c5152a120f36d30a421c9f754ff743c16913
 !README.md
 ```
 
-每个 change 子目录都可放同名文件，子目录文件只写匹配规则。按 Git ignore 风格匹配，开头的斜线相对于规则所在目录。同一目录最后一条匹配生效，更深目录的匹配优先。卸载后编辑规则，再挂载生效。
+规则相对所在目录。更深目录优先，同一目录最后一条匹配生效。上例排除根目录 test 和 Markdown 文件，重新纳入 README.md。直接编辑 change 中的规则，下一次路径查询生效。规则只排除 base，change 中的独立文件仍然可见。merge 隐藏 .git 和 .basechangefs。
 
-- 默认显示 base，存在 change 文件时优先显示 change。
-- 命中排除规则后，隐藏 base 对应文件，保留独立的 change 文件。若副本和 base 一致，副本删除，路径隐藏。
-- `!` 重新纳入上游同步。上例排除根目录 test 和 Markdown 文件，重新纳入 README.md。
-- 在 mount 删除上游文件时，在对应目录追加精确排除规则。删除仅存在于 change 的文件不会添加规则。若要重新显示已排除的上游文件，移除对应规则或追加反向规则。
+## 合并上游
 
-## 提交和更新
+卸载后提交 change，确保 base 工作区干净。先更新 base，再显式合并定制文件。
 
 ```sh
-fusermount3 -u mount
 git -C change status --short --ignored
 git -C change add -A
-git -C change diff --cached
 git -C change commit -m "Record local edits"
 git -C base pull --ff-only origin main
 ../target/release/basechangefs rebase base change
@@ -66,17 +63,15 @@ git -C change add -A
 git -C change commit -m "Advance upstream"
 ```
 
-更新需要干净的 change 仓库和可快进的上游历史。工具依据旧 base、change 和新 base 对同路径文本执行三方合并。上游吸收了本地修改时自动清理副本。被排除的本地文件独立维护。
-
-内容冲突、上游删除了本地修改的文件、双方新增不同内容等情况会报告路径。全部合并检查通过后才写入结果。冲突时可以挂载旧版调整改动，提交 change 后重试。上游重命名需要人工核对。更新不自动提交，多个文件的写入不是一个原子事务。
+rebase 从 Git 按路径读取旧提交和新提交的内容，结合 change 的文件进行三方合并。需要可快进的历史。遇到内容冲突、上游删除本地修改的文件或者双方新增不同内容，会报告路径。合并检查全部通过才写入结果。可编辑 change 解决冲突，提交后重试。多个文件写入不构成原子事务。更新不会自动提交。
 
 ## 边界与测试
 
-仅对受信任的仓库使用。挂载时临时检出锁定的 base，更新时临时检出新旧两个版本，需要足够的临时空间。请勿在挂载期间清理上游 Git 对象。挂载不提供安全沙箱，符号链接遵循系统路径解析。空目录不随 Git 同步，不支持子模块、硬链接、特殊设备和扩展属性。上游保留名为 `.basechangefs` 的路径不可用。
+仅对受信任的源码目录使用。符号链接遵循系统路径解析，挂载不提供安全沙箱。空目录不随 Git 提交，不支持硬链接、特殊设备和扩展属性。
 
 ```sh
 cargo test --locked
 cargo clippy --all-targets --locked -- -D warnings
 ```
 
-集成测试使用临时 Git 仓库和真实 FUSE 挂载，要求当前用户有挂载权限。
+集成测试在临时 Git 仓库中执行真实挂载，需要当前用户拥有 FUSE 挂载权限。

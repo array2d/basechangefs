@@ -42,7 +42,7 @@ impl Workspace {
         let root = tempdir().unwrap();
         let base = root.path().join("base");
         let change = root.path().join("change");
-        let mount = root.path().join("mount");
+        let mount = root.path().join("merge");
         fs::create_dir(&mount).unwrap();
         for name in ["base", "change"] {
             git(root.path(), &["init", "-q", name]);
@@ -325,5 +325,92 @@ fn converged_files() {
     assert!(!change.exists());
     workspace.start();
     assert_eq!(fs::read_to_string(document).unwrap(), "same upstream edit");
+    workspace.stop();
+}
+
+#[test]
+fn live_directories() {
+    let mut workspace = Workspace::new();
+    workspace.start();
+    let document = workspace.mount.join("README.md");
+    let original = workspace.base.join("README.md");
+    let local = workspace.change.join("README.md");
+    let rules = workspace.change.join(".basechangefs");
+    let header = fs::read_to_string(&rules).unwrap();
+    fs::write(&original, "base edited").unwrap();
+    assert_eq!(fs::read_to_string(&document).unwrap(), "base edited");
+    fs::write(&local, "independent").unwrap();
+    assert_eq!(fs::read_to_string(&document).unwrap(), "independent");
+    fs::write(&original, "base newest").unwrap();
+    assert_eq!(fs::read_to_string(&document).unwrap(), "independent");
+    fs::remove_file(&local).unwrap();
+    assert_eq!(fs::read_to_string(&document).unwrap(), "base newest");
+    fs::write(&rules, format!("{header}/README.md\n")).unwrap();
+    assert!(!document.exists());
+    fs::write(&document, "local").unwrap();
+    assert_eq!(fs::read_to_string(&local).unwrap(), "local");
+    fs::remove_file(&local).unwrap();
+    assert!(!document.exists());
+    fs::write(&rules, header).unwrap();
+    assert_eq!(fs::read_to_string(&document).unwrap(), "base newest");
+    let directory = workspace.base.join("src");
+    fs::create_dir(&directory).unwrap();
+    fs::write(directory.join("main.rs"), "added").unwrap();
+    let view = workspace.mount.join("src");
+    assert_eq!(fs::read_dir(&view).unwrap().count(), 1);
+    fs::rename(directory.join("main.rs"), directory.join("change.rs")).unwrap();
+    assert!(!view.join("main.rs").exists());
+    assert_eq!(fs::read_to_string(view.join("change.rs")).unwrap(), "added");
+    let changes = workspace.change.join("src");
+    fs::create_dir(&changes).unwrap();
+    fs::write(changes.join(".basechangefs"), "*.rs\n").unwrap();
+    assert_eq!(fs::read_dir(&view).unwrap().count(), 0);
+    fs::remove_file(changes.join(".basechangefs")).unwrap();
+    assert_eq!(fs::read_dir(&view).unwrap().count(), 1);
+    fs::remove_file(directory.join("change.rs")).unwrap();
+    assert_eq!(fs::read_dir(&view).unwrap().count(), 0);
+    workspace.stop();
+    assert_eq!(fs::read_dir(&workspace.mount).unwrap().count(), 0);
+}
+
+#[test]
+fn concurrent_writers() {
+    let mut workspace = Workspace::new();
+    workspace.start();
+    let base = &workspace.base;
+    let change = &workspace.change;
+    let merge = &workspace.mount;
+    std::thread::scope(|scope| {
+        for (root, view, name) in [
+            (base, merge, "README.md"),
+            (change, merge, "Cargo.toml"),
+            (merge, change, "main.rs"),
+        ] {
+            scope.spawn(move || {
+                for value in 0..40 {
+                    let bytes = format!("{name}-{value}");
+                    fs::write(root.join(name), &bytes).unwrap();
+                    assert_eq!(fs::read_to_string(view.join(name)).unwrap(), bytes);
+                }
+            });
+        }
+    });
+    let mut writer = fs::OpenOptions::new()
+        .append(true)
+        .open(merge.join("README.md"))
+        .unwrap();
+    let replacement = change.join("repository.rs");
+    fs::write(&replacement, "replacement").unwrap();
+    fs::rename(replacement, change.join("README.md")).unwrap();
+    writer.write_all(b"old descriptor").unwrap();
+    drop(writer);
+    assert_eq!(
+        fs::read_to_string(merge.join("README.md")).unwrap(),
+        "replacement"
+    );
+    assert_eq!(
+        fs::read_to_string(base.join("README.md")).unwrap(),
+        "README.md-39"
+    );
     workspace.stop();
 }
