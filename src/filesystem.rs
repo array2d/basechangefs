@@ -19,7 +19,7 @@ struct View {
     numbers: HashMap<PathBuf, u64>,
     files: HashMap<u64, File>,
     sequence: u64,
-    writers: HashMap<u64, u64>,
+    writers: HashMap<u64, (u64, bool)>,
 }
 
 pub fn mount(tree: Tree, mount: &Path) -> anyhow::Result<()> {
@@ -41,6 +41,8 @@ pub fn mount(tree: Tree, mount: &Path) -> anyhow::Result<()> {
             MountOption::DefaultPermissions,
             MountOption::NoDev,
             MountOption::NoSuid,
+            #[cfg(target_os = "macos")]
+            MountOption::CUSTOM("auto_cache".into()),
         ],
     )?;
     Ok(())
@@ -116,6 +118,7 @@ impl View {
     fn open_file(&mut self, path: &Path, flags: i32, mode: Option<u32>) -> Result<u64> {
         let access = flags & libc::O_ACCMODE;
         let writable = access != libc::O_RDONLY || mode.is_some();
+        let overlay = writable && self.tree.overlay(path)?;
         let target = if mode.is_some() {
             self.tree.prepare(path, false)?
         } else if writable {
@@ -135,15 +138,16 @@ impl View {
         }
         self.sequence += 1;
         if writable {
-            self.writers.insert(self.sequence, self.numbers[path]);
+            self.writers
+                .insert(self.sequence, (self.numbers[path], overlay));
         }
         self.files.insert(self.sequence, file);
         Ok(self.sequence)
     }
     fn close(&mut self, handle: u64) -> Result<()> {
         let file = self.files.remove(&handle).unwrap();
-        if let Some(number) = self.writers.remove(&handle)
-            && !self.writers.values().any(|writer| *writer == number)
+        if let Some((number, true)) = self.writers.remove(&handle)
+            && !self.writers.values().any(|(writer, _)| *writer == number)
             && let Some(path) = self.paths.get(&number)
             && file.metadata()?.nlink() != 0
         {
@@ -162,6 +166,7 @@ impl View {
     fn move_entry(&mut self, source: PathBuf, target: PathBuf, flags: u32) -> Result<()> {
         match flags {
             0 => {}
+            #[cfg(target_os = "linux")]
             libc::RENAME_NOREPLACE => {
                 if self.tree.resolve(&target).is_ok() {
                     return Err(Error::from_raw_os_error(libc::EEXIST));
@@ -192,7 +197,7 @@ impl View {
             if !self
                 .numbers
                 .get(&name)
-                .is_some_and(|number| self.writers.values().any(|writer| writer == number))
+                .is_some_and(|number| self.writers.values().any(|(writer, _)| writer == number))
             {
                 self.tree.prune(&name)?;
             }
@@ -228,6 +233,10 @@ impl View {
         Ok(())
     }
 }
+#[cfg(target_os = "linux")]
+const OPEN_FLAGS: u32 = fuser::consts::FOPEN_DIRECT_IO;
+#[cfg(target_os = "macos")]
+const OPEN_FLAGS: u32 = 0;
 const LIFETIME: Duration = Duration::ZERO;
 
 impl Filesystem for View {
@@ -258,7 +267,7 @@ impl Filesystem for View {
         respond!(reply,self.path(number).and_then(|name|self.tree.resolve(name)).and_then(fs::read_link),target=>reply.data(target.as_os_str().as_bytes()))
     }
     fn open(&mut self, _: &Request<'_>, number: u64, flags: i32, reply: ReplyOpen) {
-        respond!(reply,self.path(number).map(Path::to_owned).and_then(|path|self.open_file(&path,flags,None)),handle=>reply.opened(handle,fuser::consts::FOPEN_DIRECT_IO))
+        respond!(reply,self.path(number).map(Path::to_owned).and_then(|path|self.open_file(&path,flags,None)),handle=>reply.opened(handle,OPEN_FLAGS))
     }
     fn read(
         &mut self,
@@ -321,7 +330,7 @@ impl Filesystem for View {
             let handle = self.open_file(&path, flags, Some(mode & !mask))?;
             Ok((self.remember(path)?, handle))
         })();
-        respond!(reply,result,(entry,handle)=>reply.created(&LIFETIME,&entry,0,handle,fuser::consts::FOPEN_DIRECT_IO))
+        respond!(reply,result,(entry,handle)=>reply.created(&LIFETIME,&entry,0,handle,OPEN_FLAGS))
     }
     fn mkdir(
         &mut self,
@@ -438,7 +447,7 @@ impl Filesystem for View {
             }
             file.set_times(times)?;
             let entry = attributes(number, file.metadata()?);
-            if !self.writers.values().any(|writer| *writer == number) {
+            if !self.writers.values().any(|(writer, _)| *writer == number) {
                 self.tree.prune(&name)?
             }
             Ok(entry)

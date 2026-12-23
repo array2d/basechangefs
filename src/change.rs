@@ -297,6 +297,9 @@ impl Tree {
         }
         Ok(target)
     }
+    pub fn overlay(&self, name: &Path) -> io::Result<bool> {
+        Ok(self.change.layer(name, false).map_err(io::Error::other)? == Layer::Overlay)
+    }
     pub fn prune(&self, name: &Path) -> io::Result<()> {
         let upper = self.upper(name)?;
         let Some(current) = metadata(&upper)? else {
@@ -306,7 +309,7 @@ impl Tree {
             return Ok(());
         };
         if current.is_dir()
-            || self.change.layer(name, false).map_err(io::Error::other)? != Layer::Overlay
+            || !self.overlay(name)?
             || current.file_type() != original.file_type()
             || current.len() != original.len()
         {

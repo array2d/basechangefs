@@ -1,6 +1,6 @@
 # basechangefs
 
-basechangefs is a Linux FUSE filesystem that lets you edit an upstream Git working tree while keeping your changes in a separate repository.
+basechangefs is a FUSE filesystem for Linux and macOS that lets you edit an upstream Git working tree while keeping your changes in a separate repository.
 
 ## Why we hate maintaining long-lived forks
 
@@ -26,10 +26,17 @@ You can edit all three directories at once. Each lookup reads the current files 
 
 ## Install and mount
 
-You need Linux, Git, stable Rust, `fusermount3`, and access to `/dev/fuse`. On Ubuntu, run `sudo apt install fuse3 git build-essential` to install the system dependencies.
+Download the [latest release](https://github.com/array2d/basechangefs/releases/latest) for your operating system and processor. Choose `amd64` for Intel or AMD x86-64 and `arm64` for Apple Silicon or ARM64 Linux. Verify the downloaded file against `SHA256SUMS`, make it executable with `chmod +x`, and install it as `basechangefs` on your PATH.
+
+Both platforms require Git.
+
+- **Linux** binaries use static musl and do not require glibc. You need FUSE kernel support, access to `/dev/fuse`, and `fusermount3`. On Ubuntu, run `sudo apt install fuse3 git`.
+- **macOS** requires macFUSE. Run `brew install --cask macfuse` and follow the system prompts to enable it.
+
+To build from source, install stable Rust and a C toolchain. On macOS, also install `pkg-config` and set `PKG_CONFIG_PATH=/usr/local/lib/pkgconfig`.
 
 ```sh
-cargo install --locked --git https://github.com/array2d/basechangefs --tag v0.1.0 basechangefs
+cargo install --locked --git https://github.com/array2d/basechangefs --tag v0.1.1 basechangefs
 ```
 
 Set `UPSTREAM_URL` to the URL of your upstream Git repository. Run these commands in an empty directory. If you already have both repositories, skip the first two lines and make sure `merge` is empty.
@@ -41,7 +48,7 @@ mkdir -p merge
 basechangefs mount base change merge
 ```
 
-The mount runs in the foreground. Open a second terminal in the same directory, edit files under `merge`, and run `git -C change status --short` to inspect your changes. When you're done, run `fusermount3 -u merge`.
+The mount runs in the foreground. Open a second terminal in the same directory, edit files under `merge`, and run `git -C change status --short` to inspect your changes. When you're done, run `fusermount3 -u merge` on Linux or `umount merge` on macOS.
 
 ## Choose which layer to read
 
