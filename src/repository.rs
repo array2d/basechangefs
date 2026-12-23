@@ -1,7 +1,7 @@
 use anyhow::{Result, ensure};
 use std::{path::Path, process::Command};
 
-pub fn git(directory: &Path, arguments: &[&str]) -> Result<Vec<u8>> {
+fn git(directory: &Path, arguments: &[&str]) -> Result<Vec<u8>> {
     let mut command = Command::new("git");
     for key in [
         "GIT_DIR",

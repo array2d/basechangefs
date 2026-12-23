@@ -51,30 +51,25 @@ impl Workspace {
         fs::write(base.join("Cargo.toml"), "original\n").unwrap();
         git(&base, &["add", "."]);
         git(&base, &["commit", "-qm", "Initial base"]);
-        let workspace = Self {
+        Self {
             root,
             base,
             change,
             mount,
             server: None,
-        };
-        assert!(workspace.command("init").status().unwrap().success());
-        workspace
-    }
-    fn command(&self, action: &str) -> Command {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_basechangefs"));
-        command
-            .current_dir(self.root.path())
-            .arg(action)
-            .arg(&self.base)
-            .arg(&self.change);
-        if action == "mount" {
-            command.arg(&self.mount);
         }
-        command
     }
     fn start(&mut self) {
-        self.server = Some(self.command("mount").spawn().unwrap());
+        self.server = Some(
+            Command::new(env!("CARGO_BIN_EXE_basechangefs"))
+                .current_dir(self.root.path())
+                .arg("mount")
+                .arg(&self.base)
+                .arg(&self.change)
+                .arg(&self.mount)
+                .spawn()
+                .unwrap(),
+        );
         for _ in 0..200 {
             if self.mount.join("README.md").exists() || self.mount.join("main.rs").exists() {
                 return;
@@ -85,20 +80,15 @@ impl Workspace {
         panic!("mount timeout")
     }
     fn stop(&mut self) {
-        let mut server = self.server.take().unwrap();
         assert!(
             Command::new("fusermount3")
-                .arg("-u")
+                .arg("-uz")
                 .arg(&self.mount)
                 .status()
                 .unwrap()
                 .success()
         );
-        assert!(server.wait().unwrap().success());
-    }
-    fn commit(&self) {
-        git(&self.change, &["add", "."]);
-        git(&self.change, &["commit", "-qm", "Record change"]);
+        assert!(self.server.take().unwrap().wait().unwrap().success());
     }
 }
 impl Drop for Workspace {
@@ -111,61 +101,6 @@ impl Drop for Workspace {
             let _ = server.wait();
         }
     }
-}
-
-#[test]
-fn upstream() {
-    let mut workspace = Workspace::new();
-    workspace.start();
-    let document = workspace.mount.join("README.md");
-    let source = workspace.base.join("README.md");
-    let original = fs::read_to_string(&source).unwrap();
-    fs::write(&document, original.replace("first", "ours")).unwrap();
-    workspace.stop();
-    assert!(
-        !workspace
-            .command("rebase")
-            .output()
-            .unwrap()
-            .status
-            .success()
-    );
-    workspace.commit();
-    fs::write(&source, original.replace("last", "upstream")).unwrap();
-    git(&workspace.base, &["commit", "-qam", "Advance base"]);
-    workspace.start();
-    assert!(fs::read_to_string(&document).unwrap().contains("last"));
-    workspace.stop();
-    assert!(workspace.command("rebase").status().unwrap().success());
-    workspace.start();
-    assert_eq!(
-        fs::read_to_string(&document).unwrap(),
-        original
-            .replace("first", "ours")
-            .replace("last", "upstream")
-    );
-    workspace.stop();
-    workspace.commit();
-    fs::write(
-        &source,
-        original
-            .replace("first", "conflict")
-            .replace("last", "upstream"),
-    )
-    .unwrap();
-    git(&workspace.base, &["commit", "-qam", "Conflicting change"]);
-    assert!(
-        !workspace
-            .command("rebase")
-            .output()
-            .unwrap()
-            .status
-            .success()
-    );
-    assert!(git(&workspace.change, &["status", "--porcelain"]).is_empty());
-    workspace.start();
-    assert!(fs::read_to_string(document).unwrap().starts_with("ours"));
-    workspace.stop();
 }
 
 #[test]
@@ -200,7 +135,11 @@ fn original_paths() {
     assert!(copy.is_file());
     fs::set_permissions(&document, fs::Permissions::from_mode(0o644)).unwrap();
     assert!(!copy.exists());
-    fs::remove_file(workspace.mount.join("Cargo.toml")).unwrap();
+    let manifest = workspace.mount.join("Cargo.toml");
+    assert!(fs::remove_file(&manifest).is_err());
+    fs::write(&manifest, "edited").unwrap();
+    fs::remove_file(&manifest).unwrap();
+    assert_eq!(fs::read_to_string(&manifest).unwrap(), "original\n");
     let directory = workspace.mount.join("src");
     fs::create_dir(&directory).unwrap();
     fs::write(directory.join("main.rs"), [0, 255, 1]).unwrap();
@@ -210,22 +149,18 @@ fn original_paths() {
         fs::read(workspace.change.join("src/main.rs")).unwrap(),
         [0, 255, 1]
     );
-    assert!(
-        fs::read_to_string(workspace.change.join(".basechangefs"))
-            .unwrap()
-            .ends_with("/Cargo.toml\n")
-    );
     workspace.start();
     assert_eq!(
         fs::read(workspace.mount.join("main.rs")).unwrap(),
         [0, 255, 1]
     );
-    assert!(!workspace.mount.join("Cargo.toml").exists());
+    assert!(manifest.exists());
+    fs::write(&document, "local").unwrap();
     fs::rename(&document, directory.join("README.md")).unwrap();
     workspace.stop();
     assert_eq!(
         fs::read(workspace.change.join("src/README.md")).unwrap(),
-        original
+        b"local"
     );
     assert_eq!(git(&workspace.base, &["status", "--porcelain"]), "");
 }
@@ -238,61 +173,41 @@ fn nested_rules() {
     for name in ["main.rs", "change.rs", "repository.rs", "filesystem.rs"] {
         fs::write(base.join(name), "upstream").unwrap();
     }
-    git(&workspace.base, &["add", "."]);
-    git(&workspace.base, &["commit", "-qm", "Add sources"]);
-    workspace.commit();
-    assert!(workspace.command("rebase").status().unwrap().success());
+    workspace.start();
+    workspace.stop();
     fs::OpenOptions::new()
         .append(true)
         .open(workspace.change.join(".basechangefs"))
         .unwrap()
-        .write_all(b"src/*.rs\n")
+        .write_all(b"base /src/*.rs\n")
         .unwrap();
     let change = workspace.change.join("src");
     fs::create_dir(&change).unwrap();
-    fs::write(change.join(".basechangefs"), "!main.rs\n").unwrap();
-    fs::write(change.join("repository.rs"), "upstream").unwrap();
+    fs::write(change.join(".basechangefs"), "change /main.rs\n").unwrap();
+    fs::write(change.join("main.rs"), "local").unwrap();
     fs::write(change.join("change.rs"), "local").unwrap();
     workspace.start();
     let view = workspace.mount.join("src");
+    assert_eq!(fs::read_to_string(view.join("main.rs")).unwrap(), "local");
+    assert_eq!(
+        fs::read_to_string(view.join("change.rs")).unwrap(),
+        "upstream"
+    );
+    assert!(fs::write(view.join("change.rs"), "edit").is_err());
+    fs::remove_file(change.join(".basechangefs")).unwrap();
     assert_eq!(
         fs::read_to_string(view.join("main.rs")).unwrap(),
         "upstream"
     );
-    assert_eq!(fs::read_to_string(view.join("change.rs")).unwrap(), "local");
-    assert!(!view.join("repository.rs").exists());
-    assert!(!change.join("repository.rs").exists());
-    assert!(!view.join("filesystem.rs").exists());
-    fs::remove_file(view.join("main.rs")).unwrap();
-    fs::write(view.join("filesystem.rs"), "local").unwrap();
-    workspace.stop();
-    assert_eq!(
-        fs::read_to_string(change.join(".basechangefs")).unwrap(),
-        "!main.rs\n/main.rs\n"
-    );
-    workspace.commit();
-    fs::write(base.join("change.rs"), "different").unwrap();
-    fs::write(base.join("filesystem.rs"), "local").unwrap();
-    git(&workspace.base, &["commit", "-qam", "Update hidden files"]);
-    assert!(workspace.command("rebase").status().unwrap().success());
-    assert!(!change.join("filesystem.rs").exists());
-    workspace.start();
-    assert!(!view.join("main.rs").exists());
-    assert!(!view.join("filesystem.rs").exists());
-    assert_eq!(fs::read_to_string(view.join("change.rs")).unwrap(), "local");
     workspace.stop();
 }
 
 #[test]
 fn directory_move() {
     let mut workspace = Workspace::new();
-    fs::create_dir(workspace.base.join("src")).unwrap();
-    fs::write(workspace.base.join("src/main.rs"), "original").unwrap();
-    git(&workspace.base, &["add", "."]);
-    git(&workspace.base, &["commit", "-qm", "Add directory"]);
-    workspace.commit();
-    assert!(workspace.command("rebase").status().unwrap().success());
     workspace.start();
+    fs::create_dir(workspace.mount.join("src")).unwrap();
+    fs::write(workspace.mount.join("src/main.rs"), "original").unwrap();
     fs::rename(workspace.mount.join("src"), workspace.mount.join("tests")).unwrap();
     workspace.stop();
     workspace.start();
@@ -315,15 +230,13 @@ fn converged_files() {
     let document = workspace.mount.join("README.md");
     fs::write(&document, "same upstream edit").unwrap();
     workspace.stop();
-    workspace.commit();
     fs::write(&base, "same upstream edit").unwrap();
     git(
         &workspace.base,
         &["commit", "-qam", "Adopt downstream change"],
     );
-    assert!(workspace.command("rebase").status().unwrap().success());
-    assert!(!change.exists());
     workspace.start();
+    assert!(!change.exists());
     assert_eq!(fs::read_to_string(document).unwrap(), "same upstream edit");
     workspace.stop();
 }
@@ -345,12 +258,13 @@ fn live_directories() {
     assert_eq!(fs::read_to_string(&document).unwrap(), "independent");
     fs::remove_file(&local).unwrap();
     assert_eq!(fs::read_to_string(&document).unwrap(), "base newest");
-    fs::write(&rules, format!("{header}/README.md\n")).unwrap();
-    assert!(!document.exists());
-    fs::write(&document, "local").unwrap();
+    fs::write(&rules, format!("{header}base /README.md\n")).unwrap();
+    assert!(fs::write(&document, "edit").is_err());
+    fs::write(&local, "local").unwrap();
+    assert_eq!(fs::read_to_string(&document).unwrap(), "base newest");
     assert_eq!(fs::read_to_string(&local).unwrap(), "local");
     fs::remove_file(&local).unwrap();
-    assert!(!document.exists());
+    assert!(document.exists());
     fs::write(&rules, header).unwrap();
     assert_eq!(fs::read_to_string(&document).unwrap(), "base newest");
     let directory = workspace.base.join("src");
@@ -363,10 +277,12 @@ fn live_directories() {
     assert_eq!(fs::read_to_string(view.join("change.rs")).unwrap(), "added");
     let changes = workspace.change.join("src");
     fs::create_dir(&changes).unwrap();
-    fs::write(changes.join(".basechangefs"), "*.rs\n").unwrap();
-    assert_eq!(fs::read_dir(&view).unwrap().count(), 0);
-    fs::remove_file(changes.join(".basechangefs")).unwrap();
+    fs::write(changes.join("main.rs"), "other").unwrap();
+    fs::write(changes.join(".basechangefs"), "base /*.rs\n").unwrap();
     assert_eq!(fs::read_dir(&view).unwrap().count(), 1);
+    fs::remove_file(changes.join(".basechangefs")).unwrap();
+    assert_eq!(fs::read_dir(&view).unwrap().count(), 2);
+    fs::remove_file(changes.join("main.rs")).unwrap();
     fs::remove_file(directory.join("change.rs")).unwrap();
     assert_eq!(fs::read_dir(&view).unwrap().count(), 0);
     workspace.stop();
@@ -413,4 +329,57 @@ fn concurrent_writers() {
         "README.md-39"
     );
     workspace.stop();
+}
+
+#[test]
+fn independent_licenses() {
+    let mut workspace = Workspace::new();
+    let original = workspace.base.join("LICENSE");
+    let local = workspace.change.join("LICENSE");
+    let visible = workspace.mount.join("LICENSE");
+    fs::write(&original, "upstream license").unwrap();
+    git(&workspace.base, &["add", "LICENSE"]);
+    git(&workspace.base, &["commit", "-qm", "Add upstream license"]);
+    fs::write(&local, "local license").unwrap();
+    assert_eq!(fs::read_to_string(&local).unwrap(), "local license");
+    workspace.start();
+    assert_eq!(fs::read_to_string(&visible).unwrap(), "upstream license");
+    assert!(fs::write(&visible, "edit").is_err());
+    assert!(fs::remove_file(&visible).is_err());
+    assert!(fs::rename(workspace.mount.join("README.md"), &visible).is_err());
+    assert!(fs::rename(&visible, workspace.mount.join("main.rs")).is_err());
+    fs::remove_file(&original).unwrap();
+    assert!(!visible.exists());
+    assert!(fs::write(&visible, "edit").is_err());
+    assert_eq!(fs::read_to_string(&local).unwrap(), "local license");
+    fs::write(&original, "local license").unwrap();
+    workspace.stop();
+    git(&workspace.base, &["commit", "-qam", "Adopt identical text"]);
+    workspace.start();
+    assert_eq!(fs::read_to_string(&local).unwrap(), "local license");
+    workspace.stop();
+}
+
+#[test]
+fn explicit_layers() {
+    let mut workspace = Workspace::new();
+    let configuration = workspace.change.join(".basechangefs");
+    let manifest = workspace.mount.join("Cargo.toml");
+    let local = workspace.change.join("Cargo.toml");
+    let rules = "base /Cargo.toml\nchange /Cargo.toml\n";
+    fs::write(&configuration, rules).unwrap();
+    workspace.start();
+    assert!(!manifest.exists());
+    fs::write(&manifest, "original\n").unwrap();
+    assert!(local.exists());
+    fs::write(&configuration, "base /Cargo.toml\n").unwrap();
+    assert!(fs::write(&manifest, "modified").is_err());
+    fs::write(&configuration, rules).unwrap();
+    workspace.stop();
+    workspace.start();
+    assert_eq!(fs::read_to_string(&manifest).unwrap(), "original\n");
+    fs::remove_file(&manifest).unwrap();
+    assert!(!manifest.exists());
+    workspace.stop();
+    assert_eq!(fs::read_to_string(configuration).unwrap(), rules);
 }
