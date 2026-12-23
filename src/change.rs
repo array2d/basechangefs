@@ -1,30 +1,48 @@
-use crate::repository::{RULES, files, git, head};
-use anyhow::{Context, Result, bail, ensure};
+use crate::repository::{RULES, files, head};
+use anyhow::{Context, Result, ensure};
 use ignore::gitignore::GitignoreBuilder;
 use std::{
     collections::BTreeSet,
     fs::{self, File},
     io::{self, Write},
-    os::unix::fs::{PermissionsExt, symlink},
+    os::unix::fs::{MetadataExt, PermissionsExt, symlink},
     path::{Path, PathBuf},
-    process::Command,
 };
 use tempfile::NamedTempFile;
+
+const DEFAULT_PATHS: &str = "base /LICENSE
+base /LICENSE.*
+base /LICENCE
+base /LICENCE.*
+base /COPYING
+base /COPYING.*
+base /NOTICE
+base /NOTICE.*
+base /COPYRIGHT
+base /COPYRIGHT.*
+base /AUTHORS
+base /AUTHORS.*
+";
+
+#[derive(PartialEq)]
+enum Layer {
+    Base,
+    Change,
+    Overlay,
+}
 
 pub struct Change {
     pub directory: PathBuf,
     _lock: File,
 }
 
-fn replace(path: &Path, data: &[u8], mode: u32) -> Result<()> {
+fn initialize(path: &Path, data: &[u8]) -> Result<()> {
     let parent = path.parent().unwrap();
     let mut temporary = NamedTempFile::new_in(parent)?;
     temporary.write_all(data)?;
-    temporary
-        .as_file()
-        .set_permissions(fs::Permissions::from_mode(mode))?;
+
     temporary.as_file().sync_all()?;
-    temporary.persist(path)?;
+    temporary.persist_noclobber(path)?;
     File::open(parent)?.sync_all()?;
     Ok(())
 }
@@ -76,120 +94,59 @@ impl Change {
             _lock: lock,
         })
     }
-    pub fn initialize(&self, base: &Path) -> Result<()> {
-        ensure!(
-            fs::read_dir(&self.directory)?
-                .all(|entry| entry.is_ok_and(|item| item.file_name() == ".git")),
-            "change must be empty"
-        );
-        replace(
-            &self.directory.join(RULES),
-            format!("base {}\n", head(base)?).as_bytes(),
-            0o644,
-        )
-    }
-    fn configuration(&self) -> Result<(String, String)> {
-        let text = rules_text(&self.directory.join(RULES))?;
-        let (line, patterns) = text.split_once('\n').unwrap_or((&text, ""));
-        let commit = line
-            .strip_prefix("base ")
-            .context("expected base commit on first line")?;
-        ensure!(
-            matches!(commit.len(), 40 | 64) && commit.bytes().all(|byte| byte.is_ascii_hexdigit()),
-            "invalid base commit"
-        );
-        Ok((commit.to_owned(), patterns.to_owned()))
-    }
-    pub fn rebase(&self, base: &Path) -> Result<()> {
-        let (previous, patterns) = self.configuration()?;
-        let next = head(base)?;
-        ensure!(
-            git(
-                &self.directory,
-                &[
-                    "status",
-                    "--porcelain",
-                    "--ignored",
-                    "--untracked-files=all"
-                ]
-            )?
-            .is_empty(),
-            "commit change before rebase"
-        );
-        git(
-            &self.directory,
-            &["ls-files", "--error-unmatch", "--", RULES],
-        )?;
-        git(base, &["merge-base", "--is-ancestor", &previous, &next])?;
-        ensure!(
-            git(base, &["status", "--porcelain"])?.is_empty(),
-            "commit base before rebase"
-        );
-        let mut updates = Vec::new();
-        for name in files(&self.directory)? {
-            if name.ends_with(RULES) {
-                continue;
-            }
-            let path = self.directory.join(&name);
-            let local = read(&path)?;
-            let before = version(base, &previous, &name)?;
-            let after = version(base, &next, &name)?;
-            if before.as_ref() == Some(&local) || after.as_ref() == Some(&local) {
-                updates.push((path, None));
-                continue;
-            }
-            if self.hidden(&name, false)? || before == after {
-                continue;
-            }
-            let (Some(old), Some(new)) = (before, after) else {
-                bail!("add or delete conflict {}", name.display())
-            };
-            let merged = merge(&path, &local, &old, &new)
-                .with_context(|| format!("conflict {}", name.display()))?;
-            if merged == new {
-                updates.push((path, None))
-            } else if merged != local {
-                updates.push((path, Some(merged)))
-            }
-        }
-        for (path, update) in updates {
-            match update {
-                None => fs::remove_file(path)?,
-                Some(Content::File(bytes, executable)) => {
-                    replace(&path, &bytes, if executable { 0o755 } else { 0o644 })?
-                }
-                Some(Content::Link(_)) => unreachable!(),
-            }
-        }
-        replace(
-            &self.directory.join(RULES),
-            format!("base {next}\n{patterns}").as_bytes(),
-            0o644,
-        )
-    }
-    fn hidden(&self, name: &Path, directory: bool) -> Result<bool> {
+    fn layer(&self, name: &Path, directory: bool) -> Result<Layer> {
         for parent in name.parent().into_iter().flat_map(Path::ancestors) {
             let path = self.directory.join(parent).join(RULES);
             if !path.try_exists()? {
                 continue;
             }
             let mut builder = GitignoreBuilder::new(parent);
-            for line in rules_text(&path)?
-                .lines()
-                .skip(usize::from(parent.as_os_str().is_empty()))
-            {
-                builder.add_line(Some(path.clone()), line)?;
+            for (index, line) in rules_text(&path)?.lines().enumerate() {
+                if line.is_empty() {
+                    continue;
+                }
+                let (layer, pattern) = line.split_once(' ').context("expected layer and path")?;
+                if index == 0
+                    && parent.as_os_str().is_empty()
+                    && layer == "base"
+                    && matches!(pattern.len(), 40 | 64)
+                    && pattern
+                        .bytes()
+                        .all(|character| character.is_ascii_hexdigit())
+                {
+                    continue;
+                }
+                ensure!(
+                    pattern.starts_with('/'),
+                    "expected /path in {}",
+                    path.display()
+                );
+                match layer {
+                    "base" => builder.add_line(None, pattern)?,
+                    "change" => builder.add_line(None, &format!("!{pattern}"))?,
+                    _ => anyhow::bail!("unknown layer {layer}"),
+                };
             }
             let rules = builder.build()?;
             let matched = rules.matched_path_or_any_parents(name, directory);
             if !matched.is_none() {
-                return Ok(matched.is_ignore());
+                return Ok(if matched.is_ignore() {
+                    Layer::Base
+                } else {
+                    Layer::Change
+                });
             }
         }
-        Ok(false)
+        Ok(Layer::Overlay)
     }
     pub fn live(self, base: PathBuf) -> Result<Tree> {
-        self.configuration()?;
+        let configuration = self.directory.join(RULES);
+        if !configuration.try_exists()? {
+            initialize(
+                &configuration,
+                format!("base {}\n{DEFAULT_PATHS}", head(&base)?).as_bytes(),
+            )?;
+        }
         let tree = Tree { base, change: self };
         for name in files(&tree.change.directory)? {
             if !name.ends_with(RULES) {
@@ -200,71 +157,6 @@ impl Change {
     }
 }
 
-fn version(base: &Path, commit: &str, name: &Path) -> Result<Option<Content>> {
-    let entry = git(
-        base,
-        &[
-            "--literal-pathspecs",
-            "ls-tree",
-            "-z",
-            commit,
-            "--",
-            name.to_str().context("expected UTF-8 path")?,
-        ],
-    )?;
-    if entry.is_empty() {
-        return Ok(None);
-    }
-    let header = std::str::from_utf8(entry.split(|byte| *byte == b'\t').next().unwrap())?;
-    let fields: Vec<_> = header.split_whitespace().collect();
-    ensure!(fields[1] == "blob", "file type conflict {}", name.display());
-    let bytes = git(base, &["cat-file", "blob", fields[2]])?;
-    Ok(Some(match fields[0] {
-        "120000" => Content::Link(std::ffi::OsString::from_vec(bytes).into()),
-        mode => Content::File(bytes, mode == "100755"),
-    }))
-}
-
-fn merge(path: &Path, local: &Content, old: &Content, new: &Content) -> Result<Content> {
-    let (
-        Content::File(local, mode),
-        Content::File(previous, previous_mode),
-        Content::File(upstream, upstream_mode),
-    ) = (local, old, new)
-    else {
-        bail!("symbolic link conflict")
-    };
-    let data = if local == previous {
-        upstream.clone()
-    } else if upstream == previous || local == upstream {
-        local.clone()
-    } else {
-        let mut ancestor = NamedTempFile::new()?;
-        let mut incoming = NamedTempFile::new()?;
-        ancestor.write_all(previous)?;
-        incoming.write_all(upstream)?;
-        let output = Command::new("git")
-            .args(["merge-file", "-p", "--"])
-            .args([path, ancestor.path(), incoming.path()])
-            .output()?;
-        ensure!(
-            output.status.success(),
-            "content conflict {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        output.stdout
-    };
-    Ok(Content::File(
-        data,
-        if mode == previous_mode {
-            *upstream_mode
-        } else {
-            *mode
-        },
-    ))
-}
-
-use std::os::unix::{ffi::OsStringExt, fs::MetadataExt};
 pub struct Tree {
     base: PathBuf,
     change: Change,
@@ -316,18 +208,25 @@ impl Tree {
     }
     pub fn resolve(&self, name: &Path) -> io::Result<PathBuf> {
         let upper = self.upper(name)?;
-        if metadata(&upper)?.is_some() {
-            return Ok(upper);
-        }
-        let item = self.lower(name)?.ok_or_else(missing)?;
-        if self
+        let local = metadata(&upper)?;
+        let directory = match &local {
+            Some(item) => item.is_dir(),
+            None => self.lower(name)?.ok_or_else(missing)?.is_dir(),
+        };
+        match self
             .change
-            .hidden(name, item.is_dir())
+            .layer(name, directory)
             .map_err(io::Error::other)?
         {
-            return Err(missing());
+            Layer::Change => local.map(|_| upper).ok_or_else(missing),
+            Layer::Overlay if local.is_some() => Ok(upper),
+            _ => {
+                if local.is_some() {
+                    self.lower(name)?.ok_or_else(missing)?;
+                }
+                Ok(self.base.join(name))
+            }
         }
-        Ok(self.base.join(name))
     }
     pub fn children(&self, name: &Path) -> io::Result<Vec<PathBuf>> {
         let mut names = BTreeSet::new();
@@ -356,7 +255,20 @@ impl Tree {
         }
         Ok(visible)
     }
-    pub fn prepare(&self, name: &Path) -> io::Result<PathBuf> {
+    fn writable(&self, name: &Path, directory: bool) -> io::Result<()> {
+        if name.ends_with(RULES)
+            || self
+                .change
+                .layer(name, directory)
+                .map_err(io::Error::other)?
+                == Layer::Base
+        {
+            return Err(io::Error::from_raw_os_error(libc::EROFS));
+        }
+        Ok(())
+    }
+    pub fn prepare(&self, name: &Path, directory: bool) -> io::Result<PathBuf> {
+        self.writable(name, directory)?;
         let target = self.upper(name)?;
         fs::create_dir_all(target.parent().unwrap())?;
         Ok(target)
@@ -366,8 +278,8 @@ impl Tree {
         if source.starts_with(&self.change.directory) {
             return Ok(source);
         }
-        let target = self.prepare(name)?;
         let original = source.symlink_metadata()?;
+        let target = self.prepare(name, original.is_dir())?;
         if original.is_dir() {
             fs::create_dir_all(&target)?
         } else if original.is_symlink() {
@@ -394,6 +306,7 @@ impl Tree {
             return Ok(());
         };
         if current.is_dir()
+            || self.change.layer(name, false).map_err(io::Error::other)? != Layer::Overlay
             || current.file_type() != original.file_type()
             || current.len() != original.len()
         {
@@ -408,89 +321,27 @@ impl Tree {
         }
         Ok(())
     }
-    fn exclude(&self, name: &Path) -> Result<()> {
-        let Some(first) = self.lower(name)? else {
-            return Ok(());
-        };
-        let directory = first.is_dir();
-        if self.change.hidden(name, directory)? {
-            return Ok(());
+    fn editable(&self, name: &Path) -> io::Result<PathBuf> {
+        let source = self.resolve(name)?;
+        if !source.starts_with(&self.change.directory) {
+            return Err(io::Error::from_raw_os_error(libc::EROFS));
         }
-        let parent = name.parent().unwrap();
-        let relative = parent.join(RULES);
-        let path = self.prepare(&relative)?;
-        let mut text = if path.try_exists()? {
-            rules_text(&path)?
-        } else {
-            String::new()
-        };
-        if !text.is_empty() && !text.ends_with('\n') {
-            text.push('\n')
-        }
-        let filename = name
-            .file_name()
-            .unwrap()
-            .to_str()
-            .context("expected UTF-8 filename")?;
-        ensure!(
-            !filename.contains(['\n', '\r']),
-            "unsupported line break in filename"
-        );
-        text.push('/');
-        for character in filename.chars() {
-            if "*?[]{}\\ ".contains(character) {
-                text.push('\\')
-            }
-            text.push(character);
-        }
-        if directory {
-            text.push('/');
-        }
-        text.push('\n');
-        replace(&path, text.as_bytes(), 0o644)?;
-        Ok(())
+        Ok(source)
     }
     pub fn remove(&self, name: &Path, directory: bool) -> io::Result<()> {
-        let source = self.resolve(name)?;
-        if source.symlink_metadata()?.is_dir() != directory {
-            return Err(io::Error::from_raw_os_error(if directory {
-                libc::ENOTDIR
-            } else {
-                libc::EISDIR
-            }));
-        }
-        if directory && !self.children(name)?.is_empty() {
-            return Err(io::Error::from_raw_os_error(libc::ENOTEMPTY));
-        }
-        self.exclude(name).map_err(io::Error::other)?;
-        if source.starts_with(&self.change.directory) {
-            if directory {
-                let rules = source.join(RULES);
-                if rules.is_file() {
-                    fs::remove_file(rules)?
-                }
-                fs::remove_dir(source)?
-            } else {
-                fs::remove_file(source)?
-            }
-        }
-        Ok(())
-    }
-    fn materialize(&self, path: &Path, moved: &mut Vec<PathBuf>) -> io::Result<()> {
-        if self.copy(path)?.symlink_metadata()?.is_dir() {
-            for child in self.children(path)? {
-                self.materialize(&child, moved)?
-            }
+        let source = self.editable(name)?;
+        if directory {
+            fs::remove_dir(source)
         } else {
-            moved.push(path.to_owned())
+            fs::remove_file(source)
         }
-        Ok(())
     }
     pub fn rename(&self, source: &Path, target: &Path) -> io::Result<Vec<PathBuf>> {
         if target.starts_with(source) {
             return Err(io::Error::from_raw_os_error(libc::EINVAL));
         }
-        let directory = self.resolve(source)?.symlink_metadata()?.is_dir();
+        let origin = self.editable(source)?;
+        let directory = origin.symlink_metadata()?.is_dir();
         match self.resolve(target) {
             Ok(existing) => {
                 if existing.symlink_metadata()?.is_dir() != directory {
@@ -507,18 +358,20 @@ impl Tree {
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(error),
         }
-        let mut moved = Vec::new();
-        self.materialize(source, &mut moved)?;
-        let destination = self.prepare(target)?;
-        self.exclude(source).map_err(io::Error::other)?;
-        fs::rename(self.change.directory.join(source), destination)?;
-        for name in &mut moved {
-            *name = if name == source {
-                target.to_owned()
-            } else {
-                target.join(name.strip_prefix(source).unwrap())
+        let moved = if directory {
+            let mut moved = Vec::new();
+            for relative in files(&origin).map_err(io::Error::other)? {
+                self.writable(&source.join(&relative), false)?;
+                let destination = target.join(&relative);
+                self.writable(&destination, false)?;
+                moved.push(destination)
             }
-        }
+            moved
+        } else {
+            vec![target.to_owned()]
+        };
+        let destination = self.prepare(target, directory)?;
+        fs::rename(origin, destination)?;
         Ok(moved)
     }
 }

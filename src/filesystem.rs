@@ -117,7 +117,7 @@ impl View {
         let access = flags & libc::O_ACCMODE;
         let writable = access != libc::O_RDONLY || mode.is_some();
         let target = if mode.is_some() {
-            self.tree.prepare(path)?
+            self.tree.prepare(path, false)?
         } else if writable {
             self.tree.copy(path)?
         } else {
@@ -333,7 +333,7 @@ impl Filesystem for View {
         reply: ReplyEntry,
     ) {
         let result = self.child(parent, name).and_then(|path| {
-            let directory = self.tree.prepare(&path)?;
+            let directory = self.tree.prepare(&path, true)?;
             fs::DirBuilder::new()
                 .mode(mode & !mask & 0o777)
                 .create(&directory)?;
@@ -350,7 +350,7 @@ impl Filesystem for View {
         reply: ReplyEntry,
     ) {
         let result = self.child(parent, name).and_then(|path| {
-            let link = self.tree.prepare(&path)?;
+            let link = self.tree.prepare(&path, false)?;
             symlink(target, &link)?;
             let entry = self.remember(path.clone())?;
             self.tree.prune(&path)?;
