@@ -411,3 +411,20 @@ fn rejects_invalid_mount() {
     );
     assert!(!workspace.change.join(".basechangefs").exists());
 }
+
+#[test]
+fn preserve_explicit_writer() {
+    let mut workspace = Workspace::new();
+    let configuration = workspace.change.join(".basechangefs");
+    fs::write(&configuration, "change /Cargo.toml\n").unwrap();
+    workspace.start();
+    let mut writer = fs::File::create(workspace.mount.join("Cargo.toml")).unwrap();
+    writer.write_all(b"original\n").unwrap();
+    fs::write(&configuration, "").unwrap();
+    drop(writer);
+    workspace.stop();
+    assert_eq!(
+        fs::read_to_string(workspace.change.join("Cargo.toml")).unwrap(),
+        "original\n"
+    );
+}

@@ -32,7 +32,7 @@ jobs:
       CARGO_BUILD_TARGET: ${{ matrix.target }}
       BINARY: ${{ matrix.binary }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
       - if: runner.os == 'Linux'
@@ -64,7 +64,7 @@ jobs:
         run: |
           otool -L "$BINARY" | grep libfuse
           cargo test --locked --release --test filesystem rejects_invalid_mount
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.binary }}
           path: ${{ matrix.binary }}

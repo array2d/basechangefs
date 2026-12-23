@@ -19,7 +19,7 @@ struct View {
     numbers: HashMap<PathBuf, u64>,
     files: HashMap<u64, File>,
     sequence: u64,
-    writers: HashMap<u64, u64>,
+    writers: HashMap<u64, (u64, bool)>,
 }
 
 pub fn mount(tree: Tree, mount: &Path) -> anyhow::Result<()> {
@@ -118,6 +118,7 @@ impl View {
     fn open_file(&mut self, path: &Path, flags: i32, mode: Option<u32>) -> Result<u64> {
         let access = flags & libc::O_ACCMODE;
         let writable = access != libc::O_RDONLY || mode.is_some();
+        let overlay = writable && self.tree.overlay(path)?;
         let target = if mode.is_some() {
             self.tree.prepare(path, false)?
         } else if writable {
@@ -137,15 +138,16 @@ impl View {
         }
         self.sequence += 1;
         if writable {
-            self.writers.insert(self.sequence, self.numbers[path]);
+            self.writers
+                .insert(self.sequence, (self.numbers[path], overlay));
         }
         self.files.insert(self.sequence, file);
         Ok(self.sequence)
     }
     fn close(&mut self, handle: u64) -> Result<()> {
         let file = self.files.remove(&handle).unwrap();
-        if let Some(number) = self.writers.remove(&handle)
-            && !self.writers.values().any(|writer| *writer == number)
+        if let Some((number, true)) = self.writers.remove(&handle)
+            && !self.writers.values().any(|(writer, _)| *writer == number)
             && let Some(path) = self.paths.get(&number)
             && file.metadata()?.nlink() != 0
         {
@@ -195,7 +197,7 @@ impl View {
             if !self
                 .numbers
                 .get(&name)
-                .is_some_and(|number| self.writers.values().any(|writer| writer == number))
+                .is_some_and(|number| self.writers.values().any(|(writer, _)| writer == number))
             {
                 self.tree.prune(&name)?;
             }
@@ -445,7 +447,7 @@ impl Filesystem for View {
             }
             file.set_times(times)?;
             let entry = attributes(number, file.metadata()?);
-            if !self.writers.values().any(|writer| *writer == number) {
+            if !self.writers.values().any(|(writer, _)| *writer == number) {
                 self.tree.prune(&name)?
             }
             Ok(entry)
